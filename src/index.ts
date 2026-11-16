@@ -50,6 +50,33 @@ app.use('*', async (c, next) => {
   }
 });
 
+// Edge cache (Cache API): the dataset is inlined per deploy, so every public
+// page is a pure function of the bundle — repeat crawler/human hits skip the
+// O(items × facets) render entirely. /search gets a short TTL because its
+// query space is unbounded; everything else lives until the weekly refresh
+// makes it stale (bounded by s-maxage anyway).
+const EDGE_SEARCH_TTL = 'public, max-age=300, s-maxage=300';
+const EDGE_PAGE_TTL = 'public, max-age=300, s-maxage=21600';
+app.use('*', async (c, next) => {
+  const url = new URL(c.req.url);
+  if ((c.req.method !== 'GET' && c.req.method !== 'HEAD') || url.pathname.startsWith('/api/')) return next();
+  const cache = caches.default;
+  const key = new Request(c.req.url);
+  const hit = await cache.match(key);
+  if (hit) {
+    if (c.req.method === 'HEAD') return new Response(null, hit);
+    return new Response(hit.body, hit);
+  }
+  await next();
+  if (c.res.status === 200) {
+    const ttl = url.pathname === '/search' ? EDGE_SEARCH_TTL : EDGE_PAGE_TTL;
+    const stored = new Response(c.res.clone().body, c.res.clone());
+    stored.headers.set('Cache-Control', ttl);
+    c.executionCtx.waitUntil(cache.put(key, stored));
+    c.res.headers.set('Cache-Control', ttl);
+  }
+});
+
 const INSTALL_LABEL: Record<string, string> = {
   npx: 'npm / npx', uvx: 'Python (uvx / pip)', docker: 'Docker', 'go-install': 'Go', cargo: 'Rust (cargo)',
   dotnet: '.NET', jar: 'Java', source: 'From source', 'skill-md': 'SKILL.md',
